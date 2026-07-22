@@ -53,6 +53,11 @@ public sealed record AuthorizationServerMetadata
     [JsonPropertyName("code_challenge_methods_supported")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string>? CodeChallengeMethodsSupported { get; init; }
+
+    /// <summary>Whether this authorization server supports HTTPS Client ID Metadata Documents.</summary>
+    [JsonPropertyName("client_id_metadata_document_supported")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ClientIdMetadataDocumentSupported { get; init; }
 }
 
 /// <summary>

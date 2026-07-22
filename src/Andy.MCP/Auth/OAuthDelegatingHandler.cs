@@ -13,6 +13,8 @@ public sealed class OAuthDelegatingHandler : DelegatingHandler
     private readonly AuthorizationServerMetadata? _authMetadata;
     private readonly string? _clientId;
     private readonly OAuthMetadataDiscovery? _discovery;
+    private readonly IOAuthAuthorizationProvider? _authorizationProvider;
+    private readonly string? _authorizationRedirectUri;
     private AuthorizationServerMetadata? _discoveredMetadata;
 
     public OAuthDelegatingHandler(
@@ -21,7 +23,9 @@ public sealed class OAuthDelegatingHandler : DelegatingHandler
         AuthorizationServerMetadata? authMetadata = null,
         string? clientId = null,
         HttpMessageHandler? innerHandler = null,
-        OAuthMetadataDiscovery? discovery = null)
+        OAuthMetadataDiscovery? discovery = null,
+        IOAuthAuthorizationProvider? authorizationProvider = null,
+        string? authorizationRedirectUri = null)
         : base(innerHandler ?? new HttpClientHandler())
     {
         _oauthClient = oauthClient;
@@ -29,11 +33,18 @@ public sealed class OAuthDelegatingHandler : DelegatingHandler
         _authMetadata = authMetadata;
         _clientId = clientId;
         _discovery = discovery;
+        _authorizationProvider = authorizationProvider;
+        _authorizationRedirectUri = authorizationRedirectUri;
     }
 
     protected override async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request, CancellationToken cancellationToken)
     {
+        // Buffer before the first send so a one-time retry never attempts to replay streaming
+        // content that was not made safely replayable.
+        if (request.Content is not null)
+            await request.Content.LoadIntoBufferAsync();
+
         // Inject token
         var token = await _oauthClient.GetAccessTokenAsync(
             _resource, _authMetadata, _clientId, cancellationToken);
@@ -47,14 +58,27 @@ public sealed class OAuthDelegatingHandler : DelegatingHandler
         // token — if no fresh token can be obtained, surface the response (with its challenge).
         if (response.StatusCode == HttpStatusCode.Unauthorized)
         {
-            var metadata = await ResolveAuthMetadataAsync(response, cancellationToken);
+            WwwAuthenticateChallenge.TryParse(
+                response.Headers.WwwAuthenticate.FirstOrDefault()?.ToString(), out var challenge);
+            var metadata = await ResolveAuthMetadataAsync(response, challenge, cancellationToken);
 
-            var newToken = await _oauthClient.HandleUnauthorizedAsync(
-                _resource, metadata, _clientId, cancellationToken);
+            var newToken = challenge?.Error == "insufficient_scope"
+                ? await _oauthClient.HandleInsufficientScopeAsync(
+                    _resource, token, metadata, _clientId, challenge.Scopes, _authorizationProvider,
+                    _authorizationRedirectUri, cancellationToken)
+                : await _oauthClient.HandleUnauthorizedAsync(_resource, metadata, _clientId, cancellationToken);
 
             if (newToken is not null && newToken != token)
             {
-                var retryRequest = await CloneRequestAsync(request);
+                HttpRequestMessage retryRequest;
+                try
+                {
+                    retryRequest = await CloneRequestAsync(request);
+                }
+                catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException)
+                {
+                    return response; // The request could not safely be replayed.
+                }
                 retryRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", newToken);
                 response.Dispose();
                 return await base.SendAsync(retryRequest, cancellationToken);
@@ -70,7 +94,9 @@ public sealed class OAuthDelegatingHandler : DelegatingHandler
     /// protected-resource metadata (RFC 9728) then authorization-server metadata (RFC 8414/OIDC).
     /// </summary>
     private async Task<AuthorizationServerMetadata?> ResolveAuthMetadataAsync(
-        HttpResponseMessage response, CancellationToken cancellationToken)
+        HttpResponseMessage response,
+        WwwAuthenticateChallenge? challenge,
+        CancellationToken cancellationToken)
     {
         if (_authMetadata is not null)
             return _authMetadata;
@@ -79,9 +105,7 @@ public sealed class OAuthDelegatingHandler : DelegatingHandler
         if (_discovery is null)
             return null;
 
-        if (!WwwAuthenticateChallenge.TryParse(
-                response.Headers.WwwAuthenticate.FirstOrDefault()?.ToString(), out var challenge) ||
-            challenge.ResourceMetadata is null ||
+        if (challenge?.ResourceMetadata is null ||
             !Uri.TryCreate(challenge.ResourceMetadata, UriKind.Absolute, out var prmUrl))
         {
             return null;
@@ -107,18 +131,28 @@ public sealed class OAuthDelegatingHandler : DelegatingHandler
 
     private static async Task<HttpRequestMessage> CloneRequestAsync(HttpRequestMessage original)
     {
-        var clone = new HttpRequestMessage(original.Method, original.RequestUri);
+        var clone = new HttpRequestMessage(original.Method, original.RequestUri)
+        {
+            Version = original.Version,
+            VersionPolicy = original.VersionPolicy
+        };
 
         if (original.Content is not null)
         {
             var content = await original.Content.ReadAsByteArrayAsync();
             clone.Content = new ByteArrayContent(content);
-            if (original.Content.Headers.ContentType is not null)
-                clone.Content.Headers.ContentType = original.Content.Headers.ContentType;
+            foreach (var header in original.Content.Headers)
+                clone.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
         }
 
         foreach (var header in original.Headers)
-            clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        {
+            if (!string.Equals(header.Key, "Authorization", StringComparison.OrdinalIgnoreCase))
+                clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        }
+
+        foreach (var option in original.Options)
+            clone.Options.Set(new HttpRequestOptionsKey<object?>(option.Key), option.Value);
 
         return clone;
     }

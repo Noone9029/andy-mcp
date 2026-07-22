@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Web;
+using System.Collections.Concurrent;
 
 namespace Andy.MCP.Auth;
 
@@ -12,7 +13,7 @@ public sealed class OAuthClient
 {
     private readonly HttpClient _httpClient;
     private readonly ITokenStore _tokenStore;
-    private readonly SemaphoreSlim _refreshLock = new(1, 1);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _resourceLocks = new(StringComparer.Ordinal);
 
     public OAuthClient(HttpClient? httpClient = null, ITokenStore? tokenStore = null)
     {
@@ -125,7 +126,8 @@ public sealed class OAuthClient
         string resource,
         CancellationToken ct = default)
     {
-        await _refreshLock.WaitAsync(ct);
+        var refreshLock = GetResourceLock(resource);
+        await refreshLock.WaitAsync(ct);
         try
         {
             // Re-read token state inside the lock: a concurrent request may already have rotated the
@@ -166,7 +168,7 @@ public sealed class OAuthClient
         }
         finally
         {
-            _refreshLock.Release();
+            refreshLock.Release();
         }
     }
 
@@ -229,6 +231,97 @@ public sealed class OAuthClient
     }
 
     /// <summary>
+    /// Handle an <c>insufficient_scope</c> challenge through the host-provided interactive
+    /// authorization boundary. This never clears an otherwise-valid token because it may still be
+    /// useful for other resources or scopes.
+    /// </summary>
+    public async Task<string?> HandleInsufficientScopeAsync(
+        string resource,
+        string? rejectedAccessToken,
+        AuthorizationServerMetadata? metadata,
+        string? clientId,
+        IReadOnlyList<string> challengedScopes,
+        IOAuthAuthorizationProvider? authorizationProvider,
+        string? redirectUri,
+        CancellationToken ct = default)
+    {
+        if (metadata is null || string.IsNullOrWhiteSpace(clientId) || authorizationProvider is null ||
+            string.IsNullOrWhiteSpace(redirectUri) || !TryNormalizeScopes(challengedScopes, out var requestedScopes))
+        {
+            return null;
+        }
+
+        try
+        {
+            OAuthAuthorizationRequest.ValidateRedirectUri(redirectUri, nameof(redirectUri));
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+
+        var authorizationLock = GetResourceLock(resource);
+        await authorizationLock.WaitAsync(ct);
+        try
+        {
+            var existing = await _tokenStore.LoadTokensAsync(resource);
+            var missingScopes = MissingScopes(requestedScopes, existing?.Scope);
+            if (missingScopes.Count == 0)
+            {
+                // A concurrent caller may already have upgraded this resource's token. It is safe
+                // to use only a genuinely different replacement, never the token just rejected.
+                return existing is not null &&
+                       !string.Equals(existing.AccessToken, rejectedAccessToken, StringComparison.Ordinal)
+                    ? existing.AccessToken
+                    : null;
+            }
+
+            var (codeVerifier, codeChallenge) = PkceHelper.Generate();
+            var state = PkceHelper.GenerateState();
+            var request = new OAuthAuthorizationRequest
+            {
+                AuthorizationServerMetadata = metadata,
+                ClientId = clientId,
+                RedirectUri = redirectUri,
+                Resource = resource,
+                RequestedScopes = missingScopes,
+                CodeVerifier = codeVerifier,
+                State = state,
+                AuthorizationUrl = BuildAuthorizationUrl(
+                    metadata, clientId, redirectUri, codeChallenge, state, resource, string.Join(' ', missingScopes))
+            };
+
+            OAuthTokens? authorized;
+            try
+            {
+                authorized = await authorizationProvider.AuthorizeAsync(request, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                return null; // The protected-resource response remains the authoritative failure.
+            }
+
+            if (authorized is null || string.IsNullOrWhiteSpace(authorized.AccessToken) ||
+                string.Equals(authorized.AccessToken, existing?.AccessToken, StringComparison.Ordinal) ||
+                !HasScopes(authorized.Scope, missingScopes))
+            {
+                return null;
+            }
+
+            await _tokenStore.SaveTokensAsync(resource, authorized);
+            return authorized.AccessToken;
+        }
+        finally
+        {
+            authorizationLock.Release();
+        }
+    }
+
+    /// <summary>
     /// Validate the resource parameter per RFC 8707.
     /// Must have a scheme and must not contain a fragment.
     /// </summary>
@@ -239,5 +332,46 @@ public sealed class OAuthClient
 
         if (!string.IsNullOrEmpty(uri.Fragment) && uri.Fragment != "#")
             throw new ArgumentException($"Resource URI must not contain a fragment: '{resource}'", nameof(resource));
+    }
+
+    private SemaphoreSlim GetResourceLock(string resource) =>
+        _resourceLocks.GetOrAdd(resource, static _ => new SemaphoreSlim(1, 1));
+
+    private static IReadOnlyList<string> MissingScopes(IReadOnlyList<string> requiredScopes, string? grantedScope)
+    {
+        var granted = new HashSet<string>(StringComparer.Ordinal);
+        if (grantedScope is not null)
+        {
+            foreach (var scope in grantedScope.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                granted.Add(scope);
+        }
+
+        return requiredScopes.Where(scope => !granted.Contains(scope)).ToArray();
+    }
+
+    private static bool HasScopes(string? actualScope, IReadOnlyList<string> requiredScopes)
+    {
+        if (!TryNormalizeScopes(actualScope?.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [], out var actual))
+            return false;
+        var granted = new HashSet<string>(actual, StringComparer.Ordinal);
+        return requiredScopes.All(granted.Contains);
+    }
+
+    private static bool TryNormalizeScopes(IReadOnlyList<string> scopes, out IReadOnlyList<string> normalized)
+    {
+        var values = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var scope in scopes)
+        {
+            if (string.IsNullOrEmpty(scope) || scope.Any(c => c < 0x21 || c > 0x7E || c is '"' or '\\'))
+            {
+                normalized = [];
+                return false;
+            }
+
+            values.Add(scope);
+        }
+
+        normalized = values.ToArray();
+        return normalized.Count > 0;
     }
 }

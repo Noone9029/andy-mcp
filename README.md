@@ -29,11 +29,11 @@ See the **[compliance matrix](docs/compliance.md)** for exact, test-linked statu
 - Recursive JSON Schema input validation and structured tool output enforcement
 - Experimental tasks (task-augmented `tools/call` + `tasks/*`)
 - Security: opt-in Origin validation, principal-bound sessions with cross-user rejection, fail-closed body/session limits
-- OAuth: challenge parsing, correct 401 handling, safe concurrent refresh (discovery/registration partial — see matrix)
+- OAuth: discovery, Client ID Metadata Documents, RFC 7591/7592 registration management, and fail-closed scope step-up
 - OpenTelemetry tracing, dependency injection, `IHostedService`, and `appsettings.json` binding
 
-> **Not a full-compliance claim.** Several areas are partial or experimental (SSE replay, OAuth
-> discovery, resource templates, sampling tool-calling, task augmentation beyond tools). The
+> **Not a full-compliance claim.** Several areas are partial or experimental (SSE replay, resource
+> templates, sampling tool-calling, task augmentation beyond tools). The
 > matrix marks each honestly and links to tests.
 
 ## Quick Start

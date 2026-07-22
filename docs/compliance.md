@@ -67,8 +67,8 @@ Evidence: `Protocol/ProtocolRevisionTests.cs`, `Protocol/RevisionAwareJsonTests.
 | Session ↔ authenticated principal binding; cross-user rejection (403) | Stable | `Transport/StreamableHttpSessionBindingTests.cs` |
 | Unguessable session ids (no identity leakage) | Stable | `Transport/StreamableHttpSessionBindingTests.cs` |
 | Fail-closed request body (413) and session (503) limits | Stable | `Transport/StreamableHttpLimitsTests.cs` |
-| OAuth: WWW-Authenticate parsing; correct 401 (no blind retry); safe concurrent refresh; expiry skew | Partial | `Auth/OAuthAuthorizationTests.cs` |
-| OAuth: PRM/authorization-server discovery, DCR, Client ID Metadata Documents, scope step-up | Not implemented / partial | — |
+| OAuth: WWW-Authenticate parsing; correct 401; safe resource-keyed refresh and scope-step-up; expiry skew | Stable | `Auth/OAuthAuthorizationTests.cs`, `Auth/OAuthRegistrationAndScopeStepUpTests.cs` |
+| OAuth: PRM/authorization-server discovery; Client ID Metadata Document selection; RFC 7591 registration and RFC 7592 read/update/delete | Stable | `Auth/OAuth401DiscoveryTests.cs`, `Auth/OAuthDiscoveryTests.cs`, `Auth/OAuthRegistrationAndScopeStepUpTests.cs` |
 
 See **[Security configuration](#security-configuration)** below for required application settings.
 
@@ -96,7 +96,15 @@ control (e.g. Origin, authentication). Configure the following for a secure depl
   10,000 → `503`) bound resource use; tune for your deployment.
 - **OAuth** — supply the resource, authorization-server metadata, and client id to
   `OAuthDelegatingHandler`; a `401` triggers a genuine refresh or surfaces the challenge, never a
-  blind retry. Do **not** forward user tokens upstream (no token passthrough).
+  blind retry. For `insufficient_scope`, provide an `IOAuthAuthorizationProvider` and an HTTPS or
+  loopback redirect URI. The provider owns browser/UI and credential handling; it receives a PKCE
+  authorization request for only the missing ordinal scopes. A cancelled, rejected, unchanged, or
+  insufficient token leaves the original `401` untouched.
+- **Client registration** — hosts serve Client ID Metadata Documents themselves and pass their HTTPS
+  URL plus validated document to `OAuthClientRegistrationResolver`. When the authorization server
+  advertises support, that URL is the client ID; explicitly configured RFC 7591 DCR is the fallback.
+  Persist RFC 7592 registration access tokens and client credentials only in host-controlled secure
+  storage. They are never passed to the authorization provider or logged by this library.
 
 ## Local development
 
